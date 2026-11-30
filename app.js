@@ -1201,6 +1201,7 @@
         <button class="btn btn-sm btn-fantasma" id="inf-hoy">Esta semana</button>
         <button class="btn btn-sm btn-fantasma" id="inf-ant">Semana pasada</button>
         <span class="espacio"></span>
+        <button class="btn btn-sm" id="inf-mes">📅 Informe mensual de pagos</button>
         <button class="btn btn-sm btn-primario" id="inf-csv">Descargar Excel</button>
         <button class="btn btn-sm" id="inf-print">Imprimir / PDF (todos)</button>
       </div>
@@ -1216,6 +1217,7 @@
     $("#inf-ant").onclick = () => { estado.infLunes = sumarDias(lunesDe(new Date()), -7); pintarInforme(); };
     $("#inf-print").onclick = () => { document.body.classList.remove("imprimir-ficha"); window.print(); };
     $("#inf-csv").onclick = () => { estado.xlsSel = null; dialogoExcel(""); };
+    $("#inf-mes").onclick = () => dialogoPagosMes();
     pintarInforme();
   }
 
@@ -2004,6 +2006,146 @@
     return paginas.map((f, i) => `<div class="previa-pagina ${vertical ? "vertical" : "horizontal"}">
       <table class="previa-tabla ${rejilla ? "con-rejilla" : ""}">${colgroup}<tbody>${f}</tbody></table>
       <div class="previa-num">Página ${i + 1} de ${paginas.length}</div></div>`).join("");
+  }
+
+  // ---- Informe mensual de pagos: lo pagado a cada trabajadora semana a semana y la suma del mes.
+  // Una semana cuenta en el mes en el que cae su jueves (la mayoría de sus días), igual que la numeración de semanas.
+  function semanasDelMes(anio, mes) {
+    let l = lunesDe(new Date(anio, mes, 1));
+    if (sumarDias(l, 3).getMonth() !== mes) l = sumarDias(l, 7);
+    const out = [];
+    while (sumarDias(l, 3).getMonth() === mes && sumarDias(l, 3).getFullYear() === anio) { out.push(l); l = sumarDias(l, 7); }
+    return out;
+  }
+
+  function dialogoPagosMes() {
+    const hoy = new Date();
+    const def = estado.pagMes || `${hoy.getFullYear()}-${dd(hoy.getMonth() + 1)}`;
+    abrirModal("Informe mensual de pagos", `
+      <form id="form-pag">
+        <p style="margin:0">Lo que se ha pagado a cada trabajadora, semana a semana, con el total de cada una y la suma del mes.</p>
+        <label for="pag-mes">Mes</label>
+        <input id="pag-mes" type="month" value="${def}" required style="max-width:220px">
+        <p class="muted" style="font-size:.85rem;margin:6px 0 0">Cada semana (de lunes a domingo) cuenta en el mes en el que cae la mayor parte de sus días. Así ninguna semana se cuenta dos veces.</p>
+        <p class="error" id="pag-error"></p>
+        <div class="acciones"><button type="button" class="btn" data-cerrar>Cancelar</button>
+          <button type="submit" class="btn btn-primario" id="pag-btn">Ver informe</button></div>
+      </form>`);
+    $("#form-pag").onsubmit = async (e) => {
+      e.preventDefault();
+      const v = $("#pag-mes").value;
+      if (!v) return;
+      estado.pagMes = v;
+      const [a, m] = v.split("-").map(Number);
+      $("#pag-btn").disabled = true;
+      try { mostrarPrevia(await excelPagosMes(a, m - 1), dialogoPagosMes, "‹ Cambiar mes"); }
+      catch (err) { $("#pag-btn").disabled = false; $("#pag-error").textContent = "No se pudo generar: " + (err.message || err); }
+    };
+  }
+
+  async function excelPagosMes(anio, mes) {
+    await Promise.all([cargarExcelJS(), cargarPerfiles()]);
+    const semanas = semanasDelMes(anio, mes);
+    const D = await datosSemanas(semanas[0], semanas[semanas.length - 1]);
+    const fill = (argb) => ({ type: "pattern", pattern: "solid", fgColor: { argb } });
+    const fino = { style: "thin", color: { argb: "FFBFC5CE" } };
+    const vora = { top: fino, left: fino, bottom: fino, right: fino };
+    const EUR = '#,##0.00 "€"', EURV = '#,##0.00 "€";-#,##0.00 "€";""', HH = '[h]:mm;-[h]:mm;""';
+    const titulo = `${CA_MESOS[mes]} ${anio}`;
+    const dm = (d) => `${dd(d.getDate())}/${dd(d.getMonth() + 1)}`;
+    const ps = { paperSize: 9, orientation: "landscape", fitToPage: true, fitToWidth: 1, fitToHeight: 0, horizontalCentered: true,
+      margins: { left: 0.3, right: 0.3, top: 0.4, bottom: 0.4, header: 0.2, footer: 0.2 } };
+
+    // Personas con algo esa(s) semana(s): horas o anticipos
+    const conAlgo = new Set([...D.trabajos.map((t) => t.usuario_id), ...D.descuentos.map((d) => d.usuario_id)]);
+    const personas = estado.perfiles.filter((p) => conAlgo.has(p.id)).sort((a, b) => nombreDe(a).localeCompare(nombreDe(b), "es"));
+    const datos = personas.map((p) => ({ p, filas: semanas.map((l) => ({ l, sp: semanaPersona(D, p, l) })).filter((f) => f.sp.min || f.sp.ants.length) }));
+
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet("Pagaments", { pageSetup: ps, views: [{ showGridLines: false }] });
+    ws.columns = [{ width: 10 }, { width: 16 }, { width: 11 }, { width: 11 }, { width: 11 }, { width: 10 }, { width: 13 }, { width: 14 }, { width: 14 }, { width: 13 }];
+    ws.mergeCells(1, 1, 1, 10);
+    ws.getCell(1, 1).value = `PAGAMENTS A TREBALLADORES · ${titulo}`;
+    ws.getCell(1, 1).font = { bold: true, size: 15 };
+    ws.mergeCells(2, 1, 2, 10);
+    ws.getCell(2, 1).value = `Setmanes ${numSemana(semanas[0])} a ${numSemana(semanas[semanas.length - 1])} (del ${dm(semanas[0])} al ${dm(sumarDias(semanas[semanas.length - 1], 6))}/${sumarDias(semanas[semanas.length - 1], 6).getFullYear()})`;
+    ws.getCell(2, 1).font = { italic: true, size: 10, color: { argb: "FF555F6D" } };
+    const CAB = ["SETMANA", "DEL – AL", "HORES FETES", "CONTRACTE", "EXTRA", "€/HORA", "IMPORT", "DESCOMPTES", "A PAGAR", "PAGAT EL"];
+    const FMT = [null, null, HH, HH, HH, EUR, EUR, EURV, EUR, "dd/mm/yyyy"];
+    let r = 4;
+    const subtotales = [];
+    datos.forEach(({ p, filas }, idx) => {
+      ws.mergeCells(r, 1, r, 10);
+      const h = ws.getCell(r, 1);
+      h.value = `${nombreDe(p).toUpperCase()}${p.se_queda_cobrado ? "   ·   es queda l'efectiu cobrat (es descompta)" : ""}`;
+      h.font = { bold: true, size: 12, color: { argb: "FFFFFFFF" } }; h.fill = fill("FF1F3A5F");
+      h.alignment = { vertical: "middle", indent: 1 }; ws.getRow(r).height = 22;
+      r++;
+      CAB.forEach((t, i) => { const x = ws.getCell(r, i + 1); x.value = t; x.font = { bold: true, size: 9 }; x.fill = fill("FFE3E7ED"); x.border = vora; x.alignment = { horizontal: "center", vertical: "middle" }; });
+      r++;
+      const ini = r;
+      filas.forEach(({ l, sp }, i) => {
+        const c = sp.c;
+        const vals = [numSemana(l), `${dm(l)} – ${dm(sumarDias(l, 6))}`, c.horas / 24, c.contrato / 24, c.extra / 24, c.precio, c.importe, c.descuentos ? -c.descuentos : null, c.apagar,
+          sp.ficha.entregado ? fechaXls(sp.ficha.entregado) : null];
+        vals.forEach((v, k) => {
+          const x = ws.getCell(r, k + 1); x.value = v; x.border = vora;
+          if (FMT[k]) x.numFmt = FMT[k];
+          x.alignment = { horizontal: k < 2 || k === 9 ? "center" : "right", vertical: "middle" };
+          if (i % 2) x.fill = fill("FFF8F9FB");
+        });
+        ws.getCell(r, 9).font = { bold: true };
+        r++;
+      });
+      const fin = r - 1;
+      ws.mergeCells(r, 1, r, 2);
+      ws.getCell(r, 1).value = `TOTAL ${nombreDe(p).toUpperCase()}`;
+      const sum = (col, res) => ({ formula: filas.length ? `SUM(${col}${ini}:${col}${fin})` : "0", result: res });
+      const tot = filas.reduce((a, { sp }) => ({ h: a.h + sp.c.horas, imp: a.imp + sp.c.importe, des: a.des + sp.c.descuentos, ap: a.ap + sp.c.apagar }), { h: 0, imp: 0, des: 0, ap: 0 });
+      ws.getCell(r, 3).value = sum("C", tot.h / 24); ws.getCell(r, 3).numFmt = HH;
+      ws.getCell(r, 7).value = sum("G", r2(tot.imp)); ws.getCell(r, 7).numFmt = EUR;
+      ws.getCell(r, 8).value = sum("H", -r2(tot.des)); ws.getCell(r, 8).numFmt = EURV;
+      ws.getCell(r, 9).value = sum("I", r2(tot.ap)); ws.getCell(r, 9).numFmt = EUR;
+      for (let k = 1; k <= 10; k++) { const x = ws.getCell(r, k); x.font = { bold: true }; x.fill = fill("FFE2EFD9"); x.border = { top: { style: "medium" }, bottom: fino, left: fino, right: fino }; if (k > 2) x.alignment = { horizontal: "right" }; }
+      ws.getRow(r).height = 20;
+      subtotales.push({ p, fila: r, tot });
+      r += 2;
+      if (idx < datos.length - 1) ws.getRow(r - 1).height = 10;
+    });
+    // Suma del mes
+    const gran = subtotales.reduce((a, s) => ({ h: a.h + s.tot.h, imp: a.imp + s.tot.imp, des: a.des + s.tot.des, ap: a.ap + s.tot.ap }), { h: 0, imp: 0, des: 0, ap: 0 });
+    const ref = (col) => subtotales.map((s) => `${col}${s.fila}`).join("+") || "0";
+    ws.mergeCells(r, 1, r, 6);
+    ws.getCell(r, 1).value = `TOTAL PAGAT EL MES · ${titulo}`;
+    ws.getCell(r, 7).value = { formula: ref("G"), result: r2(gran.imp) }; ws.getCell(r, 7).numFmt = EUR;
+    ws.getCell(r, 8).value = { formula: ref("H"), result: -r2(gran.des) }; ws.getCell(r, 8).numFmt = EURV;
+    ws.getCell(r, 9).value = { formula: ref("I"), result: r2(gran.ap) }; ws.getCell(r, 9).numFmt = EUR;
+    for (let k = 1; k <= 10; k++) { const x = ws.getCell(r, k); x.font = { bold: true, size: 13, color: { argb: "FFFFFFFF" } }; x.fill = fill("FF1F3A5F"); x.alignment = { horizontal: k > 6 ? "right" : "left", vertical: "middle", indent: k === 1 ? 1 : 0 }; }
+    ws.getRow(r).height = 26;
+    if (!datos.length) { ws.getCell(4, 1).value = "No hi ha hores ni pagaments apuntats en aquest mes."; }
+
+    // Resumen: una fila por trabajadora y la suma
+    const rs = wb.addWorksheet("Resum", { pageSetup: ps, views: [{ showGridLines: false }] });
+    rs.columns = [{ width: 30 }, { width: 12 }, { width: 10 }, { width: 15 }, { width: 15 }, { width: 16 }];
+    rs.mergeCells("A1:F1"); rs.getCell("A1").value = `RESUM DE PAGAMENTS · ${titulo}`; rs.getCell("A1").font = { bold: true, size: 15 };
+    const cabR = rs.getRow(3); cabR.values = ["TREBALLADORA", "HORES FETES", "SETMANES", "IMPORT", "DESCOMPTES", "TOTAL PAGAT"];
+    cabR.height = 24;
+    cabR.eachCell((x) => { x.font = { bold: true, color: { argb: "FFFFFFFF" } }; x.fill = fill("FF1F3A5F"); x.alignment = { horizontal: "center", vertical: "middle" }; x.border = vora; });
+    subtotales.forEach((s, i) => {
+      const row = rs.addRow([nombreDe(s.p), s.tot.h / 24, datos[i].filas.length, r2(s.tot.imp), s.tot.des ? -r2(s.tot.des) : null, r2(s.tot.ap)]);
+      row.eachCell({ includeEmpty: true }, (x) => { x.border = vora; if (i % 2) x.fill = fill("FFF8F9FB"); });
+      row.getCell(6).font = { bold: true }; row.height = 20;
+    });
+    const u = 3 + subtotales.length;
+    const trR = rs.addRow(["TOTAL DEL MES", { formula: `SUM(B4:B${u})`, result: gran.h / 24 }, "", { formula: `SUM(D4:D${u})`, result: r2(gran.imp) }, { formula: `SUM(E4:E${u})`, result: -r2(gran.des) }, { formula: `SUM(F4:F${u})`, result: r2(gran.ap) }]);
+    trR.height = 24;
+    trR.eachCell({ includeEmpty: true }, (x) => { x.font = { bold: true, size: 12 }; x.fill = fill("FFE3E7ED"); x.border = { top: { style: "medium" }, bottom: { style: "medium" }, left: fino, right: fino }; });
+    rs.getColumn(2).numFmt = HH; rs.getColumn(3).alignment = { horizontal: "center" };
+    [4, 6].forEach((k) => (rs.getColumn(k).numFmt = EUR)); rs.getColumn(5).numFmt = EURV;
+    rs.getCell(u + 3, 1).value = "TOTAL PAGAT = import de les hores extra − descomptes (anticips i, si n'és el cas, l'efectiu que es queda la treballadora).";
+    rs.getCell(u + 3, 1).font = { italic: true, size: 9, color: { argb: "FF555F6D" } };
+    rs.mergeCells(u + 3, 1, u + 3, 6);
+    return { wb, nombre: `pagaments_${anio}-${dd(mes + 1)}.xlsx` };
   }
 
   function mostrarPrevia(libro, volver, textoVolver = "‹ Cambiar semanas o persona") {
